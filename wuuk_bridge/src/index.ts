@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { PushReceiver } from '@eneris/push-receiver';
+import { createPushReceiver } from './push-receiver.js';
 import { batteryTargets, readBattery, type BatteryProfile } from './battery.js';
 import { firebaseConfig } from './firebase-config.js';
 import { HomeAssistantMqtt } from './mqtt.js';
@@ -68,7 +68,7 @@ async function main(): Promise<void> {
     process.env.MQTT_USERNAME, process.env.MQTT_PASSWORD);
   mqtt.client.on('error', () => console.error('MQTT connection error'));
   const sentTime = installFirebaseSentTimeTracker();
-  const push = new PushReceiver({
+  const push = createPushReceiver({
     firebase: firebaseConfig,
     bundleId: 'com.wuuklabs.android.store',
     credentials: state.credentials,

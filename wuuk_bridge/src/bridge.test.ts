@@ -8,6 +8,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { firebaseConfig } from './firebase-config.js';
+import { createPushReceiver } from './push-receiver.js';
 import { Aedes } from 'aedes';
 import { connectAsync } from 'mqtt';
 import { addonEnvironment } from './addon-options.js';
@@ -95,6 +98,7 @@ test('drops a replayed Firebase ring and persists its ID while delivering fresh 
       const receiverModule = require(entry);
       const Parser = require(join(dirname(entry), 'parser.js')).default;
       receiverModule.PushReceiver = class extends EventEmitter {
+        whenReady = Promise.resolve();
         constructor(config) { super(); this.persistentIds = config.persistentIds; this.fcmToken = 'test-token'; }
         onCredentialsChanged(fn) { this.on('credentials', fn); }
         onNotification(fn) { this.on('notification', fn); }
@@ -152,6 +156,49 @@ const testCredentials = {
   config: { projectId: 'test-project', vapidKey: '', bundleId: 'test-bundle' },
 };
 
+test('Firebase survives repeated pre-login socket closures and reconnects', async (t) => {
+  const sockets: EventEmitter[] = [];
+  class FakeSocket extends EventEmitter {
+    setKeepAlive() {}
+    connect() { sockets.push(this); }
+    write() {}
+    end() {}
+    destroy() {}
+  }
+  t.mock.method(createRequire(import.meta.url)('node:tls'), 'TLSSocket', function () { return new FakeSocket(); });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const credentials = { ...testCredentials, gcm: { ...testCredentials.gcm, androidId: '123' } };
+  const receiver = createPushReceiver({ firebase: firebaseConfig, credentials });
+  t.after(() => receiver.destroy());
+  t.mock.method(receiver, 'registerIfNeeded', async () => credentials);
+  const availability: boolean[] = [];
+  receiver.onReady(() => availability.push(true));
+  receiver.on('ON_DISCONNECT', () => availability.push(false));
+  const connected = receiver.connect();
+  await nextTurn();
+  // MCS v41 LoginResponse with a one-byte id.
+  const login = Buffer.from([41, 3, 3, 10, 1, 65]);
+  sockets[0].emit('data', login);
+  await connected;
+  for (let i = 0; i < 3; i++) {
+    sockets[i].emit('close');
+    t.mock.timers.tick((i + 1) * 1000);
+    await nextTurn();
+    assert.equal(sockets.length, i + 2);
+  }
+  sockets[3].emit('data', login);
+  await receiver.whenReady;
+  assert.deepEqual(availability, [true, false, false, false, true]);
+});
+
+test('destroying a receiver before login still cancels readiness for callers', async () => {
+  const receiver = createPushReceiver({ firebase: firebaseConfig });
+  const ready = receiver.whenReady;
+  receiver.destroy();
+  await nextTurn();
+  await assert.rejects(ready, /Client destroyed/);
+});
+
 test('replaces legacy and changed-account registrations and preserves same-account state', () => {
   const legacy: ReceiverState = {
     deviceId: 'installation-id', credentials: testCredentials, persistentIds: ['old-message'],
@@ -204,6 +251,7 @@ test('startup persists account ownership before connecting and keeps state after
       const account = process.env.TEST_ACCOUNT;
       const expectedToken = process.env.TEST_EXISTING_TOKEN || undefined;
       receiverModule.PushReceiver = class extends EventEmitter {
+        whenReady = Promise.resolve();
         constructor(options) {
           super();
           assert.equal(options.credentials?.fcm.token, expectedToken);
